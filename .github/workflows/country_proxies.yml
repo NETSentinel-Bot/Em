@@ -1,0 +1,87 @@
+name: Organize Country Proxies and Mirror
+
+# Runs automatically after the scanner workflow finishes successfully,
+# and can also be started manually to re-organize the current alive.txt
+# without rescanning.
+on:
+  workflow_run:
+    workflows: ["ProxyIP Checking Tool + Mirror"]
+    types: [completed]
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+concurrency:
+  group: country-proxies
+  cancel-in-progress: false
+
+jobs:
+  organize-and-mirror:
+    if: github.event_name == 'workflow_dispatch' || github.event.workflow_run.conclusion == 'success'
+    runs-on: ubuntu-latest
+    name: 🌍 Organizing Proxies by Country
+    timeout-minutes: 10
+
+    steps:
+      - name: Checkout Source Repository
+        uses: actions/checkout@v7
+        with:
+          ref: main
+
+      - name: ⚙️ Setup GoLang
+        uses: actions/setup-go@v5
+        with:
+          go-version: '1.26'
+
+      - name: 🌍 Organize Proxies by Country
+        run: go run ./cmd/organize
+
+      - name: 📤 Commit Results to Source
+        run: |
+          git config --global user.name "NET-Sentinel Bot"
+          git config --global user.email "224584266+NetSentinel-Bot@users.noreply.github.com"
+
+          git add country_proxies
+
+          if git diff --staged --quiet; then
+            echo "No changes to commit in source repository."
+          else
+            git commit -m "Country proxies updated."
+            git push origin main
+            echo "✅ Source repository updated."
+          fi
+
+      - name: Checkout Destination Repository
+        uses: actions/checkout@v7
+        with:
+          repository: NiREvil/vless
+          token: ${{ secrets.DEST_REPO_TOKEN }}
+          path: destination_repo
+
+      - name: 📁 Sync country_proxies to Destination
+        run: |
+          TARGET_DIR="destination_repo/sub/country_proxies"
+          mkdir -p "$TARGET_DIR"
+
+          # --delete removes country files that no longer exist in the
+          # source, so stale countries do not linger in the destination.
+          rsync -a --delete country_proxies/ "$TARGET_DIR/"
+          echo "✅ country_proxies synced to $TARGET_DIR"
+          ls "$TARGET_DIR" | wc -l
+
+      - name: ⚪ Commit and Push to Destination
+        run: |
+          cd destination_repo
+          git config --global user.name "NET-Sentinel Bot"
+          git config --global user.email "224584266+NetSentinel-Bot@users.noreply.github.com"
+
+          git add sub/country_proxies
+
+          if git diff --staged --quiet; then
+            echo "No changes to commit in destination repository."
+          else
+            git commit -m "auto: update country proxies"
+            git push
+            echo "✅ Destination repository updated successfully."
+          fi
