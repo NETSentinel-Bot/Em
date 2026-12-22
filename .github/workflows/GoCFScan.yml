@@ -12,7 +12,7 @@ jobs:
   scan-and-mirror:
     runs-on: ubuntu-latest
     name: ☁️ Checking Proxies & Mirror
-    timeout-minutes: 40
+    timeout-minutes: 50
 
     steps:
       - name: Checkout Source Repository
