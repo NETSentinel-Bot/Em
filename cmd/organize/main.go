@@ -39,8 +39,8 @@ const creditsBlock = ` /**
  * PROXYIP CHECKERS
  *  - https://proxyip.victoriacross.ir
  *  - https://checker-3j2.pages.dev
+ *  - https://proxy-ip.vauth.workers.dev
  *  - https://check.proxyip.cmliussss.net
- *  - https://cprx.goku7.workers.dev
  *  - https://t.me/ProxyIPChecker_Bot
  *
  * STAY IN TOUCH
