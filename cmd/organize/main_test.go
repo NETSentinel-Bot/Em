@@ -111,6 +111,12 @@ func TestRunEndToEnd(t *testing.T) {
 	if strings.Count(string(csvContent), "\n") != 3 { // header + two 443 rows
 		t.Fatalf("02_proxies.csv should contain only port 443 rows:\n%s", csvContent)
 	}
+	if !strings.HasPrefix(string(csvContent), "IP Address,Port,Region,ASN\n") {
+		t.Fatalf("02_proxies.csv header should match REvil-proxies.csv:\n%s", csvContent)
+	}
+	if !strings.Contains(string(csvContent), "103.11.76.116,443,US,Example ISP\n") {
+		t.Fatalf("02_proxies.csv row format is wrong:\n%s", csvContent)
+	}
 
 	update, err := os.ReadFile(filepath.Join(output, "01_last_update.txt"))
 	if err != nil {

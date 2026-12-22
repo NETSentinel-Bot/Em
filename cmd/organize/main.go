@@ -329,15 +329,17 @@ func ipPortLines(proxies []ProxyEntry) string {
 	return b.String()
 }
 
+// proxiesCSVContent uses the same clean columns as the scanner's
+// REvil-proxies.csv, restricted to port 443 like the old Rust organizer.
 func proxiesCSVContent(proxies []ProxyEntry) string {
 	var b strings.Builder
-	b.WriteString("IP Address, Port, TLS, Data Center, Region, City, ASN, latency\n")
+	b.WriteString("IP Address,Port,Region,ASN\n")
 	for _, p := range proxies {
 		if p.Port != 443 {
 			continue
 		}
 		isp := strings.ReplaceAll(p.ISP, ",", " ")
-		fmt.Fprintf(&b, "%s,%d,true,%s,N/A,-,%s,-\n", p.IP, p.Port, p.Country, isp)
+		fmt.Fprintf(&b, "%s,%d,%s,%s\n", p.IP, p.Port, p.Country, isp)
 	}
 	return b.String()
 }
