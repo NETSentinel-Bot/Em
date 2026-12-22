@@ -5,36 +5,51 @@ import (
 	"crypto/tls"
 	"emilia/useragent"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
+	"math/rand/v2"
 	"net"
 	"net/http"
 	"net/url"
 	"os"
+	"os/signal"
 	"regexp"
 	"sort"
 	"strconv"
 	"strings"
 	"sync"
 	"sync/atomic"
+	"syscall"
 	"time"
 )
 
 const (
 	Debug         = false
 	TimeoutSec    = 5
-	MaxConcurrent = 100
+	MaxConcurrent = 500
+
+	// Results are checkpointed to the output files this often during the
+	// scan, so an interrupted run keeps everything found so far.
+	CheckpointIntervalSec = 20
+
+	// Soft deadline for launching new checks. When it hits, in-flight
+	// checks finish, partial results are saved and the program exits
+	// normally, so the workflow still commits them instead of losing the
+	// whole run to the job timeout. Override with the
+	// SCAN_DEADLINE_MINUTES environment variable; 0 disables it.
+	DefaultScanDeadlineMin = 45
 )
 
 var workerURLs []string
 
 const (
-	TraceURL           = "https://1.1.1.1/cdn-cgi/trace"
-	AwsURL             = "https://checkip.amazonaws.com"
-	FileInput          = "Data/input.txt"
-	FileExclude        = "Data/exclude.txt"
-	FileAlive          = "Data/alive.txt"
-	FileAliveCountry   = "Data/REvil-proxies.csv"
+	TraceURL         = "https://1.1.1.1/cdn-cgi/trace"
+	AwsURL           = "https://checkip.amazonaws.com"
+	FileInput        = "Data/input.txt"
+	FileExclude      = "Data/exclude.txt"
+	FileAlive        = "Data/alive.txt"
+	FileAliveCountry = "Data/REvil-proxies.csv"
 )
 
 var regexOrg = regexp.MustCompile(`[^a-zA-Z0-9\s]`)
@@ -74,7 +89,7 @@ type Stats struct {
 }
 
 func main() {
-	if err := os.MkdirAll("Data", 0750); err != nil { 
+	if err := os.MkdirAll("Data", 0750); err != nil {
 		fmt.Printf("❌ Failed to create Data folder: %v\n", err)
 		return
 	}
@@ -97,7 +112,7 @@ func main() {
 	if realIP != "" {
 		fmt.Printf("%s\n\n", realIP)
 	} else {
-		fmt.Println("N/A (skip validation)\n")
+		fmt.Print("N/A (skip validation)\n\n")
 	}
 
 	countryLimits := loadCountryLimits(FileExclude)
@@ -115,10 +130,48 @@ func main() {
 		fmt.Println("❌ No proxies to scan.")
 		return
 	}
-	fmt.Println("Starting parallel socket scan, please wait..\n")
+	// Shuffle so concurrent checks are spread across countries and
+	// providers instead of hammering one block of the sorted input, and so
+	// a partial scan is representative of the whole list. Country limits
+	// were already applied while reading, so the selected set is unchanged.
+	rand.Shuffle(len(proxies), func(i, j int) {
+		proxies[i], proxies[j] = proxies[j], proxies[i]
+	})
+
+	deadline := scanDeadline()
+	if deadline > 0 {
+		fmt.Printf("⏰ Soft deadline: %s (SCAN_DEADLINE_MINUTES=0 disables)\n", deadline)
+	}
+	fmt.Printf("💾 Checkpointing results every %ds\n", CheckpointIntervalSec)
+	fmt.Print("Starting parallel socket scan, please wait..\n\n")
 
 	stats := &Stats{Total: int32(len(proxies))}
-	resultsChan := make(chan CheckResult, len(proxies))
+	resultsChan := make(chan CheckResult, 1024)
+	collectorDone := make(chan int)
+	go collectResults(resultsChan, collectorDone)
+
+	// First Ctrl+C / SIGTERM stops launching new checks and saves what we
+	// have; a second one exits immediately.
+	stopChan := make(chan struct{})
+	var stopOnce sync.Once
+	sigChan := make(chan os.Signal, 2)
+	signal.Notify(sigChan, os.Interrupt, syscall.SIGTERM)
+	defer signal.Stop(sigChan)
+	go func() {
+		sig := <-sigChan
+		fmt.Printf("\n⚠️ Received %v: stopping new checks, saving results so far...\n", sig)
+		stopOnce.Do(func() { close(stopChan) })
+		sig = <-sigChan
+		fmt.Printf("\n⚠️ Received %v again: exiting immediately.\n", sig)
+		os.Exit(130)
+	}()
+
+	var deadlineChan <-chan time.Time
+	if deadline > 0 {
+		timer := time.NewTimer(deadline)
+		defer timer.Stop()
+		deadlineChan = timer.C
+	}
 
 	var wg sync.WaitGroup
 	sem := make(chan struct{}, MaxConcurrent)
@@ -128,10 +181,28 @@ func main() {
 	done := make(chan bool)
 	go progressMonitor(ticker, done, stats)
 
+	stoppedEarly := false
+launchLoop:
 	for _, p := range proxies {
-		wg.Add(1)
-		sem <- struct{}{}
+		select {
+		case <-stopChan:
+			stoppedEarly = true
+			break launchLoop
+		default:
+		}
 
+		select {
+		case sem <- struct{}{}:
+		case <-stopChan:
+			stoppedEarly = true
+			break launchLoop
+		case <-deadlineChan:
+			fmt.Printf("\n⏰ Soft deadline (%s) reached: stopping new checks, saving partial results...\n", deadline)
+			stoppedEarly = true
+			break launchLoop
+		}
+
+		wg.Add(1)
 		go func(proxy ProxyInput) {
 			defer wg.Done()
 			defer func() { <-sem }()
@@ -146,21 +217,64 @@ func main() {
 			resultsChan <- res
 		}(p)
 	}
-	
+
 	wg.Wait()
 	close(done)
-	close(resultsChan)
 
-	fmt.Println("\n\n💡 Scanning completed. Saving results.")
-
-	var validProxies []ValidProxy
-	for res := range resultsChan {
-		if res.Valid && res.Data != nil {
-			validProxies = append(validProxies, *res.Data)
-		}
+	checked := atomic.LoadInt32(&stats.Checked)
+	if stoppedEarly || checked < stats.Total {
+		fmt.Printf("\n⚠️ Partial scan: checked %d/%d proxies, %d live proxies found. Saving results.\n",
+			checked, stats.Total, atomic.LoadInt32(&stats.Live))
+	} else {
+		fmt.Println("\n\n💡 Scanning completed. Saving results.")
 	}
 
-	saveResults(validProxies)
+	close(resultsChan)
+	<-collectorDone
+}
+
+// collectResults owns the list of live proxies. It checkpoints them to the
+// output files periodically and saves the final list when the channel closes.
+func collectResults(resultsChan <-chan CheckResult, done chan<- int) {
+	var validProxies []ValidProxy
+	dirty := false
+
+	ticker := time.NewTicker(CheckpointIntervalSec * time.Second)
+	defer ticker.Stop()
+
+	for {
+		select {
+		case res, ok := <-resultsChan:
+			if !ok {
+				saveResults(validProxies)
+				done <- len(validProxies)
+				return
+			}
+			if res.Valid && res.Data != nil {
+				validProxies = append(validProxies, *res.Data)
+				dirty = true
+			}
+		case <-ticker.C:
+			if dirty && len(validProxies) > 0 {
+				saveCheckpoint(validProxies)
+				dirty = false
+			}
+		}
+	}
+}
+
+func scanDeadline() time.Duration {
+	raw := strings.TrimSpace(os.Getenv("SCAN_DEADLINE_MINUTES"))
+	if raw == "" {
+		return DefaultScanDeadlineMin * time.Minute
+	}
+	minutes, err := strconv.Atoi(raw)
+	if err != nil || minutes < 0 {
+		fmt.Printf("⚠️ Invalid SCAN_DEADLINE_MINUTES=%q, using default %d minutes.\n",
+			raw, DefaultScanDeadlineMin)
+		return DefaultScanDeadlineMin * time.Minute
+	}
+	return time.Duration(minutes) * time.Minute
 }
 
 func loadConfig() bool {
@@ -224,7 +338,10 @@ func isValidURL(rawURL string) bool {
 func checkProxyManualSocket(input ProxyInput, realIP string) CheckResult {
 
 	for i, target := range workerURLs {
-		body, code := rawSocketRequest(target, input.IP, input.Port)
+		body, code, fatal := rawSocketRequest(target, input.IP, input.Port)
+		if fatal {
+			return CheckResult{Valid: false}
+		}
 		if code == 200 {
 			var resp WorkerResponse
 			if err := json.Unmarshal(body, &resp); err == nil {
@@ -255,7 +372,10 @@ func checkProxyManualSocket(input ProxyInput, realIP string) CheckResult {
 		}
 	}
 
-	body, code := rawSocketRequest(TraceURL, input.IP, input.Port)
+	body, code, fatal := rawSocketRequest(TraceURL, input.IP, input.Port)
+	if fatal {
+		return CheckResult{Valid: false}
+	}
 	if code == 200 {
 		ip, loc := parseTraceDetails(string(body))
 
@@ -278,7 +398,10 @@ func checkProxyManualSocket(input ProxyInput, realIP string) CheckResult {
 		}
 	}
 
-	body, code = rawSocketRequest(AwsURL, input.IP, input.Port)
+	body, code, fatal = rawSocketRequest(AwsURL, input.IP, input.Port)
+	if fatal {
+		return CheckResult{Valid: false}
+	}
 	if code == 200 {
 		ip := strings.TrimSpace(string(body))
 		if isValidIP(ip) && (realIP == "" || ip != realIP) {
@@ -306,15 +429,21 @@ func normalizeCountry(country string) string {
 	return country
 }
 
-func rawSocketRequest(targetURL, proxyIP, proxyPort string) ([]byte, int) {
+// rawSocketRequest dials the proxy IP directly and speaks TLS with the
+// target's SNI. The third return value reports a fatal failure: the proxy
+// endpoint itself is unreachable or unresponsive, so retrying it with a
+// different target cannot help and the caller should give up on this proxy.
+// Non-fatal failures (TLS alert, HTTP error, invalid body) may be specific
+// to one target, so the caller may fall back to the next one.
+func rawSocketRequest(targetURL, proxyIP, proxyPort string) ([]byte, int, bool) {
 	parsedURL, err := url.Parse(targetURL)
 	if err != nil {
-		return nil, 0
+		return nil, 0, false
 	}
 
 	host := parsedURL.Hostname()
 	if host == "" {
-		return nil, 0
+		return nil, 0, false
 	}
 
 	path := parsedURL.Path
@@ -323,13 +452,15 @@ func rawSocketRequest(targetURL, proxyIP, proxyPort string) ([]byte, int) {
 	}
 
 	if proxyPort == "" {
-		return nil, 0
+		return nil, 0, false
 	}
 
 	conn, err := net.DialTimeout("tcp", net.JoinHostPort(proxyIP, proxyPort),
 		time.Duration(TimeoutSec)*time.Second)
 	if err != nil {
-		return nil, 0
+		// Every target dials this same IP:port, so a dial failure
+		// (refused, timeout, unreachable) dooms them all.
+		return nil, 0, true
 	}
 	defer conn.Close()
 
@@ -341,14 +472,16 @@ func rawSocketRequest(targetURL, proxyIP, proxyPort string) ([]byte, int) {
 
 	tlsConn := tls.Client(conn, tlsConfig)
 	if tlsConn == nil {
-		return nil, 0
+		return nil, 0, false
 	}
 
 	deadline := time.Now().Add(time.Duration(TimeoutSec) * time.Second)
 	tlsConn.SetDeadline(deadline)
 
 	if err := tlsConn.Handshake(); err != nil {
-		return nil, 0
+		// A silent server that accepts TCP but never speaks TLS will
+		// hang every target the same way; a TLS alert may be SNI-specific.
+		return nil, 0, isTimeout(err)
 	}
 	defer tlsConn.Close()
 
@@ -363,22 +496,27 @@ func rawSocketRequest(targetURL, proxyIP, proxyPort string) ([]byte, int) {
 	)
 
 	if _, err := tlsConn.Write([]byte(rawRequest)); err != nil {
-		return nil, 0
+		return nil, 0, isTimeout(err)
 	}
 
 	reader := bufio.NewReader(tlsConn)
 	resp, err := http.ReadResponse(reader, nil)
 	if err != nil {
-		return nil, 0
+		return nil, 0, isTimeout(err)
 	}
 	defer resp.Body.Close()
 
 	body, err := io.ReadAll(resp.Body)
 	if err != nil {
-		return nil, resp.StatusCode
+		return nil, resp.StatusCode, false
 	}
 
-	return body, resp.StatusCode
+	return body, resp.StatusCode, false
+}
+
+func isTimeout(err error) bool {
+	var netErr net.Error
+	return errors.As(err, &netErr) && netErr.Timeout()
 }
 
 func getPublicIPDirect() (string, error) {
@@ -554,14 +692,19 @@ func progressMonitor(ticker *time.Ticker, done chan bool, stats *Stats) {
 		select {
 		case <-done:
 			elapsed := time.Since(startTime).Round(time.Second)
-			fmt.Printf("🏁 [Final] Time: %s | Checked: %d/%d (100%%) | ✅ Live: %d\n",
-				elapsed, stats.Total, stats.Total, atomic.LoadInt32(&stats.Live))
+			checked := atomic.LoadInt32(&stats.Checked)
+			percent := 0.0
+			if stats.Total > 0 {
+				percent = float64(checked) / float64(stats.Total) * 100
+			}
+			fmt.Printf("🏁 [Final] Time: %s | Checked: %d/%d (%.1f%%) | ✅ Live: %d\n",
+				elapsed, checked, stats.Total, percent, atomic.LoadInt32(&stats.Live))
 			return
 		case <-ticker.C:
 			current := atomic.LoadInt32(&stats.Checked)
 			live := atomic.LoadInt32(&stats.Live)
 			total := stats.Total
-			
+
 			percent := 0.0
 			if total > 0 {
 				percent = float64(current) / float64(total) * 100
@@ -580,20 +723,8 @@ func saveResults(proxies []ValidProxy) {
 		return
 	}
 
-	sort.Slice(proxies, func(i, j int) bool {
-		if proxies[i].Country == proxies[j].Country {
-			return proxies[i].IP < proxies[j].IP
-		}
-		return proxies[i].Country < proxies[j].Country
-	})
-
-	if err := writeToFile(FileAlive, proxies); err != nil {
-		fmt.Printf("❌ Failed to save %s: %v\n", FileAlive, err)
-		return
-	}
-
-	if err := writeToFileByCountry(FileAliveCountry, proxies); err != nil {
-		fmt.Printf("❌ Failed to save %s: %v\n", FileAliveCountry, err)
+	if err := writeResults(proxies); err != nil {
+		fmt.Printf("❌ Failed to save results: %v\n", err)
 		return
 	}
 
@@ -602,42 +733,75 @@ func saveResults(proxies []ValidProxy) {
 	fmt.Printf("   ● %s : %d proxies successfully saved (grouped by country).\n", FileAliveCountry, len(proxies))
 }
 
-func writeToFile(filename string, proxies []ValidProxy) error {
-	file, err := os.Create(filename)
-	if err != nil {
-		return err
+func saveCheckpoint(proxies []ValidProxy) {
+	if err := writeResults(proxies); err != nil {
+		fmt.Printf("⚠️ Checkpoint failed: %v\n", err)
+		return
 	}
-	defer file.Close()
+	fmt.Printf("💾 Checkpoint saved: %d live proxies so far.\n", len(proxies))
+}
 
-	writer := bufio.NewWriter(file)
-	for _, p := range proxies {
-		line := fmt.Sprintf("%s,%s,%s,%s\n", p.IP, p.Port, p.Country, p.Org)
-		if _, err := writer.WriteString(line); err != nil {
-			return err
+func writeResults(proxies []ValidProxy) error {
+	sort.Slice(proxies, func(i, j int) bool {
+		if proxies[i].Country == proxies[j].Country {
+			return proxies[i].IP < proxies[j].IP
 		}
+		return proxies[i].Country < proxies[j].Country
+	})
+
+	if err := writeToFile(FileAlive, proxies); err != nil {
+		return fmt.Errorf("%s: %w", FileAlive, err)
 	}
-	return writer.Flush()
+	if err := writeToFileByCountry(FileAliveCountry, proxies); err != nil {
+		return fmt.Errorf("%s: %w", FileAliveCountry, err)
+	}
+	return nil
+}
+
+func writeToFile(filename string, proxies []ValidProxy) error {
+	return writeLinesAtomic(filename, "", proxies)
 }
 
 func writeToFileByCountry(filename string, proxies []ValidProxy) error {
-	file, err := os.Create(filename)
+	return writeLinesAtomic(filename, "IP Address,Port,Region,ASN\n", proxies)
+}
+
+// writeLinesAtomic writes to a temporary file and renames it over the
+// target, so a checkpoint interrupted mid-write never leaves a truncated
+// output file behind.
+func writeLinesAtomic(filename, header string, proxies []ValidProxy) error {
+	tmpFilename := filename + ".tmp"
+
+	file, err := os.Create(tmpFilename)
 	if err != nil {
 		return err
 	}
-	defer file.Close()
 
 	writer := bufio.NewWriter(file)
-
-	if _, err := writer.WriteString("IP Address,Port,Region,ASN\n"); err != nil {
-		return err
-	}
-
-	for _, p := range proxies {
-		line := fmt.Sprintf("%s,%s,%s,%s\n", p.IP, p.Port, p.Country, p.Org)
-		if _, err := writer.WriteString(line); err != nil {
+	if header != "" {
+		if _, err := writer.WriteString(header); err != nil {
+			file.Close()
+			os.Remove(tmpFilename)
 			return err
 		}
 	}
+	for _, p := range proxies {
+		line := fmt.Sprintf("%s,%s,%s,%s\n", p.IP, p.Port, p.Country, p.Org)
+		if _, err := writer.WriteString(line); err != nil {
+			file.Close()
+			os.Remove(tmpFilename)
+			return err
+		}
+	}
+	if err := writer.Flush(); err != nil {
+		file.Close()
+		os.Remove(tmpFilename)
+		return err
+	}
+	if err := file.Close(); err != nil {
+		os.Remove(tmpFilename)
+		return err
+	}
 
-	return writer.Flush()
+	return os.Rename(tmpFilename, filename)
 }
