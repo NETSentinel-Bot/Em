@@ -4,152 +4,82 @@ on:
   workflow_dispatch:
   schedule:
     - cron: '17 3 * * 1,4'
-    
+
 permissions:
   contents: write
 
+env:
+  GIT_AUTHOR_NAME: Diana-Cl
+  GIT_AUTHOR_EMAIL: 135276904+Diana-Cl@users.noreply.github.com
+  GIT_COMMITTER_NAME: NET-Sentinel Bot
+  GIT_COMMITTER_EMAIL: 224584266+NetSentinel-Bot@users.noreply.github.com
+
 jobs:
-  scan-and-mirror:
+  scan-organize-mirror:
+    concurrency:
+      group: country-proxies
+      cancel-in-progress: false
     runs-on: ubuntu-latest
-    name: ☁️ Checking Proxies & Mirror
-    timeout-minutes: 50
+    name: ☁️ Checking Proxies, Organizing & Mirror
+    timeout-minutes: 30
 
     steps:
-      - name: Checkout Source Repository
-        uses: actions/checkout@v7
+      - uses: actions/checkout@v7
 
-      - name: ⚙️ Setup GoLang
-        uses: actions/setup-go@v5
+      - uses: actions/setup-go@v5
         with:
           go-version: '1.26'
 
       - name: 🔍 Run Checker
         env:
           WORKER_URLS: ${{ secrets.WORKER_URLS }}
-        run: |
-          go run main.go
+        run: go run main.go
 
-      - name: 📤 Commit Results to Source
-        if: success()
+      # Commit scan results first, so they survive even if organizing fails.
+      - name: 📤 Commit Scan Results
         run: |
-          git config --global user.name "NET-Sentinel Bot"
-          git config --global user.email "224584266+NetSentinel-Bot@users.noreply.github.com"
-          
           git add Data/alive.txt Data/REvil-proxies.csv
-          
           if git diff --staged --quiet; then
-            echo "No changes to commit in source repository."
+            echo "No scan changes to commit."
           else
             git commit -m "Proxies successfully updated."
             git push origin main
-            echo "✅ Source repository updated."
           fi
-
-      - name: Checkout Destination Repository
-        if: success()
-        uses: actions/checkout@v7
-        with:
-          repository: NiREvil/vless
-          token: ${{ secrets.DEST_REPO_TOKEN }}
-          path: destination_repo
-
-      - name: 📁 Copy REvil-proxies.csv to Destination
-        if: success()
-        run: |
-          mkdir -p destination_repo/edge/assets
-          
-          echo "Copying Data/REvil-proxies.csv → edge/assets/REvil-proxies.csv"
-          cp Data/REvil-proxies.csv destination_repo/edge/assets/REvil-proxies.csv
-          
-          echo "✅ File copied successfully."
-          ls -la destination_repo/edge/assets/REvil-proxies.csv
-
-      - name: ⚪ Commit and Push to Destination
-        if: success()
-        run: |
-          cd destination_repo
-          
-          git config --global user.name "NET-Sentinel Bot"
-          git config --global user.email "224584266+NetSentinel-Bot@users.noreply.github.com"
-          
-          git add edge/assets/REvil-proxies.csv
-          
-          if git diff --staged --quiet; then
-            echo "No changes to commit in destination repository."
-          else
-            git commit -m "auto: sync REvil-proxies.csv from source"
-            git push
-            echo "✅ Destination repository updated successfully."
-          fi
-
-  organize-and-mirror:
-    needs: scan-and-mirror
-    concurrency:
-      group: country-proxies
-      cancel-in-progress: false
-    runs-on: ubuntu-latest
-    name: 🗺️ Organizing Proxies by Country
-    timeout-minutes: 10
-
-    steps:
-      - name: Checkout Source Repository
-        uses: actions/checkout@v7
-        with:
-          ref: main
-
-      - name: ⚙️ Setup GoLang
-        uses: actions/setup-go@v5
-        with:
-          go-version: '1.26'
 
       - name: 🗺️ Organize Proxies by Country
         run: go run ./cmd/organize
 
-      - name: 📤 Commit Results to Source
+      - name: 📥 Commit Country Proxies
         run: |
-          git config --global user.name "NET-Sentinel Bot"
-          git config --global user.email "224584266+NetSentinel-Bot@users.noreply.github.com"
-
           git add country_proxies
-
           if git diff --staged --quiet; then
-            echo "No changes to commit in source repository."
+            echo "No country changes to commit."
           else
             git commit -m "Country proxies updated."
             git push origin main
-            echo "✅ Source repository updated."
           fi
 
-      - name: Checkout Destination Repository
-        uses: actions/checkout@v7
+      - uses: actions/checkout@v7
         with:
           repository: NiREvil/vless
           token: ${{ secrets.DEST_REPO_TOKEN }}
           path: destination_repo
 
-      - name: 📁 Sync country_proxies to Destination
+      # REvil-proxies.csv and the country files land in the destination together.
+      - name: 📁 Sync Outputs to Destination
         run: |
-          TARGET_DIR="destination_repo/sub/country_proxies"
-          mkdir -p "$TARGET_DIR"
-
-          # --delete removes country files that no longer exist in the
-          # source, so stale countries do not linger in the destination.
-          rsync -a --delete country_proxies/ "$TARGET_DIR/"
-          echo "✅ country_proxies synced to $TARGET_DIR"
-          ls "$TARGET_DIR" | wc -l
+          mkdir -p destination_repo/edge/assets destination_repo/sub/country_proxies
+          cp Data/REvil-proxies.csv destination_repo/edge/assets/REvil-proxies.csv
+          rsync -a --delete country_proxies/ destination_repo/sub/country_proxies/
+          echo "✅ Synced REvil-proxies.csv and $(ls destination_repo/sub/country_proxies | wc -l) country files"
 
       - name: ⚪ Commit and Push to Destination
+        working-directory: destination_repo
         run: |
-          cd destination_repo
-          git config --global user.name "NET-Sentinel Bot"
-          git config --global user.email "224584266+NetSentinel-Bot@users.noreply.github.com"
-
-          git add sub/country_proxies
-
+          git add edge/assets/REvil-proxies.csv sub/country_proxies
           if git diff --staged --quiet; then
             echo "No changes to commit in destination repository."
           else
-            git commit -m "auto: update country proxies"
+            git commit -m "auto: sync REvil-proxies.csv and country proxies from source"
             git push
-            echo "◼️ Destination repository updated successfully."
           fi
